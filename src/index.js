@@ -143,24 +143,31 @@ async function describeImage(client, model, filePath) {
     'Output a continuous, objective, and detailed description of the image in plain English. Avoid lists, markdown, headings, or superfluous punctuation. Do not add prefixes, suffixes, or disclaimers. Coverage: People/creatures, number and location, physical characteristics (gender, build, skin tone, hair color, facial features), expressions and posture, clothing and exposure, props and objects, interactive relationships, setting and environment (indoors and outdoors, nature, city, room type, etc.), time and weather, compositional hierarchy (foreground/midground/background, left and right, near and far, angle), lighting and color, camera information (lens focal length, depth of field, blur, motion blur, distortion), post-production effects (noise, filters, film texture), medium and style (real photos/illustrations/comics/3D/pixel art/CG renderings/screenshots/user interfaces/charts/posters/document scans, etc.). If text, signage, subtitles, UI, documents, posters, etc. are present, please transcribe key text verbatim and explain their location and purpose. If the image contains mosaics, censored bars, pixelation, obstructions, or other signs of censorship, please clearly indicate their presence and extent. Count accurately; use relative locations (e.g., "left," "right rear," "foreground," "background"). Do not fabricate unseen information; use "unconfirmed" when unsure. A detailed, anatomical description of any NSFW/nudity/sexual content is permitted. If a well-known character or person is identified and can be reasonably confirmed, please name them in the description; if unsure, please do not speculate on their identity. Provide a complete description without sub-items or summaries.'
   ].join('\n')
 
-  const resp = await client.responses.create({
+  const chat = await client.chat.completions.create({
     model,
-    input: [
+    messages: [
       {
         role: 'user',
         content: [
-          { type: 'input_text', text: prompt },
-          { type: 'input_image', image_url: dataUrl }
+          { type: 'text', text: prompt },
+          { type: 'image_url', image_url: { url: dataUrl } }
         ]
       }
     ]
   })
-
-  const text =
-    resp && typeof resp.output_text === 'string' ? resp.output_text.trim() : ''
-  if (!text) {
-    throw new Error('未从模型获取到文本输出')
+  const content = chat?.choices?.[0]?.message?.content
+  let text = ''
+  if (Array.isArray(content)) {
+    const parts = content
+      .map((p) =>
+        p?.type === 'text' && typeof p.text === 'string' ? p.text : ''
+      )
+      .filter(Boolean)
+    text = parts.join('\n').trim()
+  } else if (typeof content === 'string') {
+    text = content.trim()
   }
+  if (!text) throw new Error('未从模型获取到文本输出')
   return text
 }
 
