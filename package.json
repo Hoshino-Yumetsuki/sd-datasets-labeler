@@ -4,11 +4,13 @@
   "main": "src/index.js",
   "type": "module",
   "scripts": {
-    "start": "node src/index.js --server",
+    "start": "node src/index.js",
+    "label": "node src/index.js",
     "lint": "biome check && biome lint",
     "lint-fix": "biome format --write && biome lint --write"
   },
   "dependencies": {
+    "openai": "^5.15.0"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.2.0"
