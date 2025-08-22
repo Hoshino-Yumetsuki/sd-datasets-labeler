@@ -180,6 +180,22 @@ def mcut_threshold(probs: np.ndarray) -> float:
     return float(thresh)
 
 
+def select_providers() -> List[str]:
+    """Auto-select ONNX Runtime providers.
+    Prefer CUDA if available, else CPU. Keep CPU as fallback.
+    Also consider DirectML or ROCm if present.
+    """
+    avail = set(rt.get_available_providers())
+    # Preferred order
+    if "CUDAExecutionProvider" in avail:
+        return ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    if "ROCMExecutionProvider" in avail:
+        return ["ROCMExecutionProvider", "CPUExecutionProvider"]
+    if "DmlExecutionProvider" in avail:
+        return ["DmlExecutionProvider", "CPUExecutionProvider"]
+    return ["CPUExecutionProvider"]
+
+
 class Predictor:
     def __init__(self, hf_token: Optional[str] = None):
         self.model_target_size: Optional[int] = None
@@ -216,8 +232,14 @@ class Predictor:
         self.general_indexes = general_idx
         self.character_indexes = character_idx
 
-        # Recreate InferenceSession
-        self.model = rt.InferenceSession(model_path)
+        # Recreate InferenceSession with auto GPU selection
+        providers = select_providers()
+        logging.info(f"ONNX providers: {providers}")
+        try:
+            self.model = rt.InferenceSession(model_path, providers=providers)
+        except Exception as e:
+            logging.warning(f"GPU Provider 初始化失败，将回退到 CPU。错误: {e}")
+            self.model = rt.InferenceSession(model_path, providers=["CPUExecutionProvider"])
         _, height, width, _ = self.model.get_inputs()[0].shape
         self.model_target_size = int(height)
 
