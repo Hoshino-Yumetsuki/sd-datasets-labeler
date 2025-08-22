@@ -4,6 +4,7 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import OpenAI from 'openai'
+import sharp from 'sharp'
 
 const SUPPORTED_EXTS = new Set([
   '.jpg',
@@ -54,8 +55,10 @@ function parseArgs(argv) {
       case 'no-overwrite':
         args.overwrite = false // 关闭覆盖
         break
+      case 'compress':
+        args.compress = true
+        break
       default:
-        // 忽略未知参数
         break
     }
   }
@@ -133,14 +136,31 @@ async function runWithConcurrency(items, worker, concurrency) {
   return results
 }
 
-async function describeImage(client, model, filePath) {
+async function describeImage(
+  client,
+  model,
+  filePath,
+  { compress = false } = {}
+) {
   const ext = path.extname(filePath).toLowerCase()
   const mime = mimeFromExt(ext)
-  const data = await fs.readFile(filePath)
+  let data = await fs.readFile(filePath)
+
+  if (compress && ext === '.png') {
+    try {
+      const buf = await sharp(data, { sequentialRead: true })
+        .png({ compressionLevel: 9, effort: 10, adaptiveFiltering: true })
+        .toBuffer()
+      if (buf.length < data.length) data = buf
+    } catch (_e) {
+      throw new Error('未安装可选依赖 sharp，请先运行：yarn add sharp')
+    }
+  }
+
   const dataUrl = `data:${mime};base64,${data.toString('base64')}`
 
   const prompt = [
-    'Output an objective, detailed description of the image in plain English. Avoid lists, markdown, headings, or unnecessary punctuation. Do not add prefixes, suffixes, or disclaimers. Colloquial terms such as "girl" are permitted. Include the following: characters/creatures, number and location, physical characteristics (gender, body type, skin tone, hair color, facial features), expressions and poses, clothing and exposure, props and objects, interactive relationships, setting and environment (indoors and outdoors, nature, urban, room type, etc.), time of day and weather, compositional hierarchy (foreground/midground/background, left and right, near and far, angle), lighting and color, camera information (lens focal length, depth of field, blur, motion blur, distortion), post-production effects (noise, filters, film grain), medium and style (real photos/illustrations/comics/3D/pixel art/CG renders/screenshots/user interfaces/diagrams/posters/document scans, etc.). If text, logos, captions, user interfaces, documents, posters, etc. are present, please transcribe key text verbatim and explain their location and purpose. If the image contains mosaics, bars, pixelation, obstructions, or other signs of obstruction, clearly indicate their presence and extent. Count accurately; use relative positions (e.g., "left," "right rear," "foreground," "background"). Do not fabricate undisclosed information; if unsure, omit it and do not describe it. Detailed descriptions of any NSFW/nudity/sexual content are permitted, using direct nouns and plain language. If a well-known person or figure is identified and can be reasonably confirmed, please include their name in the description; if unsure, do not speculate on their identity. Provide a complete description without subheadings or summaries. Keep the output as concise as possible while still meeting the above requirements.'
+    '请用通俗易懂的英语提供图片的详细客观描述。这将用于图片说明。请避免使用列表、Markdown 格式、标题或不必要的标点符号。请勿添加前缀、后缀或免责声明。可以使用诸如“女孩、胸部、裸露”之类的口语化词语。描述应包含以下内容：人物/生物、数量和位置、物理特征（性别、体型、肤色、发色、面部特征）、表情和姿势、服饰和曝光、道具和物体、互动关系、场景和环境（室内和室外、自然、城市、房间类型等）、时间和天气、构图层次（前景/中景/背景、左右、远近、角度）、灯光和色彩。如果图片包含文字、徽标、标题、用户界面、文档、海报等，请逐字转录关键文字并注明其位置和用途。如果图片包含马赛克、条纹、像素化、遮挡或其他遮挡，请清晰标明其存在及范围。请准确计数；使用相对位置（例如，“左”、“右后”、“前景”、“背景”）。请勿捏造未公开的信息；如果不确定，请省略而非描述。允许使用直接名词和通俗易懂的语言详细描述任何 NSFW/裸露/性内容。如果识别出知名人物并可合理确认，请在描述中包含其姓名；如果不确定，请勿推测其身份。请提供完整的描述；请勿使用标题或摘要，也不要添加描述或推断图片的类别或信息，例如“未显示其他元素或图形。无法确定这是屏幕截图还是特意创建的图像”。这是不允许的。'
   ].join('\n')
 
   const chat = await client.chat.completions.create({
@@ -225,7 +245,7 @@ async function main() {
   }
 
   console.log(
-    `发现图片 ${allFiles.length} 张。并发：${args.concurrency}，覆盖已存在TXT：${args.overwrite ? '是' : '否'}，模型：${args.model}${baseURL ? `，endpoint：${baseURL}` : ''}`
+    `发现图片 ${allFiles.length} 张。并发：${args.concurrency}，覆盖已存在TXT：${args.overwrite ? '是' : '否'}，模型：${args.model}${baseURL ? `，endpoint：${baseURL}` : ''}，压缩：${args.compress ? '开' : '关'}`
   )
 
   let success = 0
@@ -244,7 +264,9 @@ async function main() {
       try {
         const text = await withRetries(async (attempt) => {
           if (attempt > 1) console.log(`[重试${attempt}] ${imgPath}`)
-          return describeImage(client, args.model, imgPath)
+          return describeImage(client, args.model, imgPath, {
+            compress: !!args.compress
+          })
         })
         await fs.writeFile(outTxt, text, 'utf8')
         success++

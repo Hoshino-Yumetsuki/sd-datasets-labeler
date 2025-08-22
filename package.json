@@ -10,7 +10,8 @@
     "lint-fix": "biome format --write && biome lint --write"
   },
   "dependencies": {
-    "openai": "^5.15.0"
+    "openai": "^5.15.0",
+    "sharp": "^0.34.3"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.2.0"
