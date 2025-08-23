@@ -4,3 +4,5 @@ pandas
 pillow
 huggingface_hub
 hf_xet
+openai
+opencv-python

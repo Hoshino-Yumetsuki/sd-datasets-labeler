@@ -4,11 +4,14 @@ import os
 from pathlib import Path
 from typing import Iterable, List, Tuple, Dict, Optional
 
+import base64
 import numpy as np
 import onnxruntime as rt
 import pandas as pd
 from PIL import Image
 import huggingface_hub
+import cv2
+from openai import OpenAI
 
 
 # =============================
@@ -33,6 +36,14 @@ MODEL_FILENAME = "model.onnx"
 LABEL_FILENAME = "selected_tags.csv"
 
 HF_TOKEN = os.environ.get("HF_TOKEN", "")
+# OpenAI settings from environment
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", None)
+OPENAI_BASE_URL = os.environ.get("BASE_URL", None)
+
+# Built-in prompt for LLM annotation
+DEFAULT_LLM_PROMPT = (
+    "Please provide a detailed, objective description of the image in plain English. This will be used for the image caption. Please avoid using lists, Markdown formatting, headings, or unnecessary punctuation. Do not add prefixes, suffixes, or disclaimers. Colloquial terms such as \"girls, breasts, nudity\" are acceptable. The description should include the following: people\/creatures, number and location, physical characteristics (gender, body type, skin tone, hair color, facial features), expressions and poses, clothing and exposure, props and objects, interactive relationships, setting and environment (indoors and outdoors, nature, urban, room type, etc.), time of day and weather, compositional hierarchy (foreground\/midground\/background, left and right, near and far, angle), lighting, and color. If the image includes text, logos, titles, user interfaces, documents, posters, etc., please transcribe the key text verbatim and indicate its location and purpose. If the image contains mosaics, stripes, pixelation, occlusion, or other obstructions, please clearly indicate their presence and extent. Count accurately; use relative positions (e.g., \"left,\" \"right back,\" \"foreground,\" \"background\"). Don't fabricate undisclosed information; if unsure, omit it rather than describe it. Describing any NSFW\/nudity\/sexual content in detail using direct nouns and plain language is permitted. If a well-known person is identified and can be reasonably confirmed, include their name in the description; if unsure, don't speculate on their identity. Provide a complete description; don't use a title or summary, and don't add descriptions or infer categories or information about the image, such as \"No other elements or graphics are shown. Unable to determine if this is a screenshot or a specially created image.\" This is not permitted."
+)
 
 # Kaomojis (for label formatting consistency)
 kaomojis = [
@@ -158,11 +169,26 @@ def parse_args() -> argparse.Namespace:
         default="INFO",
         help="日志级别",
     )
+    # OpenAI options
+    parser.add_argument(
+        "--openai-model",
+        type=str,
+        default=os.environ.get("OPENAI_MODEL", "gpt-4o-mini"),
+        help="用于视觉标注的 OpenAI 模型名（支持 OpenAI 兼容服务）",
+    )
+    parser.add_argument(
+        "--openai-max-tokens",
+        type=int,
+        default=2048,
+        help="LLM 输出的最大 tokens 数",
+    )
     return parser.parse_args()
 
 
 def load_labels(df: pd.DataFrame) -> Tuple[List[str], List[int], List[int], List[int]]:
-    name_series = df["name"].map(lambda x: x.replace("_", " ") if x not in kaomojis else x)
+    name_series = df["name"].map(
+        lambda x: x.replace("_", " ") if x not in kaomojis else x
+    )
     tag_names = name_series.tolist()
     rating_indexes = list(np.where(df["category"] == 9)[0])
     general_indexes = list(np.where(df["category"] == 0)[0])
@@ -239,8 +265,10 @@ class Predictor:
             self.model = rt.InferenceSession(model_path, providers=providers)
         except Exception as e:
             logging.warning(f"GPU Provider 初始化失败，将回退到 CPU。错误: {e}")
-            self.model = rt.InferenceSession(model_path, providers=["CPUExecutionProvider"])
-        _, height, width, _ = self.model.get_inputs()[0].shape
+            self.model = rt.InferenceSession(
+                model_path, providers=["CPUExecutionProvider"]
+            )
+        _, height, _ = self.model.get_inputs()[0].shape
         self.model_target_size = int(height)
 
         self.last_loaded_repo = model_repo
@@ -299,13 +327,17 @@ class Predictor:
         if general_mcut_enabled:
             general_probs = np.array([x[1] for x in general_names])
             general_thresh = mcut_threshold(general_probs)
-        general_res = {name: score for name, score in general_names if score > general_thresh}
+        general_res = {
+            name: score for name, score in general_names if score > general_thresh
+        }
 
         character_names = [labels[i] for i in self.character_indexes]
         if character_mcut_enabled:
             character_probs = np.array([x[1] for x in character_names])
             character_thresh = max(0.15, mcut_threshold(character_probs))
-        character_res = {name: score for name, score in character_names if score > character_thresh}
+        character_res = {
+            name: score for name, score in character_names if score > character_thresh
+        }
 
         sorted_general = sorted(general_res.items(), key=lambda x: x[1], reverse=True)
         sorted_general_strings = [x[0] for x in sorted_general]
@@ -314,6 +346,69 @@ class Predictor:
         )
 
         return sorted_general_strings, rating, character_res, general_res
+
+
+def compress_image_lossless_png(image: Image.Image) -> Tuple[bytes, str]:
+    """使用 OpenCV 进行无损 PNG 编码并尽量压缩体积。
+    返回 (bytes, mime)；mime 固定为 "image/png"。
+    """
+    # PIL -> numpy (RGB)
+    if image.mode != "RGB":
+        img_rgb = image.convert("RGB")
+    else:
+        img_rgb = image
+    np_img = np.array(img_rgb)
+    # RGB -> BGR for OpenCV
+    np_bgr = cv2.cvtColor(np_img, cv2.COLOR_RGB2BGR)
+    # 高压缩等级（0-9，9 最小体积，仍为无损）
+    success, buf = cv2.imencode(".png", np_bgr, [int(cv2.IMWRITE_PNG_COMPRESSION), 9])
+    if not success:
+        raise RuntimeError("PNG 无损压缩失败")
+    return buf.tobytes(), "image/png"
+
+
+def llm_annotate_image(
+    image: Image.Image,
+    model: str,
+    prompt: str,
+    max_tokens: int,
+    api_key: Optional[str],
+    base_url: Optional[str],
+) -> str:
+    """调用 OpenAI 兼容视觉模型进行标注。若未配置 API Key，则返回空字符串。"""
+    if not api_key:
+        return ""
+
+    img_bytes, mime = compress_image_lossless_png(image)
+    b64 = base64.b64encode(img_bytes).decode("utf-8")
+
+    client = (
+        OpenAI(api_key=api_key, base_url=base_url)
+        if base_url
+        else OpenAI(api_key=api_key)
+    )
+    try:
+        resp = client.chat.completions.create(
+            model=model,
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:{mime};base64,{b64}"},
+                        },
+                    ],
+                }
+            ],
+            max_tokens=max_tokens,
+        )
+        content = resp.choices[0].message.content if resp.choices else ""
+        return (content or "").strip()
+    except Exception as e:
+        logging.warning(f"LLM 标注失败: {e}")
+        return ""
 
 
 def find_images(root: Path, exts: Iterable[str], recursive: bool) -> List[Path]:
@@ -326,34 +421,27 @@ def find_images(root: Path, exts: Iterable[str], recursive: bool) -> List[Path]:
     return images
 
 
-def write_tags_txt(
+def write_final_txt(
     img_path: Path,
-    general_tags: str,
-    rating: Dict[str, float],
-    character_res: Dict[str, float],
-    include_characters: bool,
-    include_rating: bool,
-    sep: str,
+    llm_output: str,
+    tag_output: str,
 ) -> bool:
+    """写入结果到同名 .txt：
+    第一部分为 LLM 输出；空一行；第二部分为 tag 输出。
+    """
     out_path = img_path.with_suffix(".txt")
-    # 始终覆盖写入
-
-    lines: List[str] = []
-    if include_rating and rating:
-        # 取概率最高的 rating 作为第一行
-        top = max(rating.items(), key=lambda x: x[1])[0]
-        lines.append(top)
-
-    final_tags = general_tags
-    if include_characters and character_res:
-        chars_sorted = ", ".join(x for x, _ in sorted(character_res.items(), key=lambda x: x[1], reverse=True))
-        if final_tags:
-            final_tags = sep.join([final_tags, chars_sorted])
-        else:
-            final_tags = chars_sorted
-
-    lines.append(final_tags)
-    out_path.write_text("\n".join(lines).strip() + "\n", encoding="utf-8")
+    llm_part = (llm_output or "").strip()
+    tag_part = (tag_output or "").strip()
+    if llm_part and tag_part:
+        content = f"{llm_part}\n\n{tag_part}\n"
+    elif llm_part and not tag_part:
+        content = f"{llm_part}\n\n"
+    elif not llm_part and tag_part:
+        # 保留一个空行代表 LLM 区块
+        content = f"\n{tag_part}\n"
+    else:
+        content = "\n"
+    out_path.write_text(content, encoding="utf-8")
     return True
 
 
@@ -391,7 +479,7 @@ def main() -> None:
                 except Exception:
                     pass
 
-                general_str, rating, char_res, _ = predictor.predict(
+                general_str, char_res, _ = predictor.predict(
                     image=im,
                     model_repo=args.model,
                     general_thresh=args.general_threshold,
@@ -399,15 +487,34 @@ def main() -> None:
                     character_thresh=args.character_threshold,
                     character_mcut_enabled=args.mcut_character,
                 )
+                # 生成 LLM 输出（若配置了 API Key）
+                llm_out = llm_annotate_image(
+                    image=im,
+                    model=args.openai_model,
+                    prompt=DEFAULT_LLM_PROMPT,
+                    max_tokens=args.openai_max_tokens,
+                    api_key=OPENAI_API_KEY,
+                    base_url=OPENAI_BASE_URL,
+                )
 
-            changed = write_tags_txt(
+            # 组装 tag 输出（保留 include_characters 逻辑；不再写 rating 行）
+            final_tags = general_str
+            if args.include_characters and char_res:
+                chars_sorted = ", ".join(
+                    x
+                    for x, _ in sorted(
+                        char_res.items(), key=lambda x: x[1], reverse=True
+                    )
+                )
+                if final_tags:
+                    final_tags = args.tag_separator.join([final_tags, chars_sorted])
+                else:
+                    final_tags = chars_sorted
+
+            changed = write_final_txt(
                 img_path=img_path,
-                general_tags=general_str,
-                rating=rating,
-                character_res=char_res,
-                include_characters=args.include_characters,
-                include_rating=args.include_rating,
-                sep=args.tag_separator,
+                llm_output=llm_out,
+                tag_output=final_tags,
             )
             if changed:
                 processed += 1
@@ -415,7 +522,9 @@ def main() -> None:
             else:
                 skipped += 1
             if idx % 20 == 0 or idx == len(images):
-                logging.info(f"进度 {idx}/{len(images)} | 已写入: {processed} 跳过: {skipped} 失败: {failed}")
+                logging.info(
+                    f"进度 {idx}/{len(images)} | 已写入: {processed} 跳过: {skipped} 失败: {failed}"
+                )
         except Exception as e:
             failed += 1
             logging.warning(f"处理失败: {img_path} | {e}")
