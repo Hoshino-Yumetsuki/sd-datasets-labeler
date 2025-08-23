@@ -90,6 +90,12 @@ def parse_args() -> argparse.Namespace:
         help="要扫描的图片目录",
     )
     parser.add_argument(
+        "--image-quality",
+        type=int,
+        default=70,
+        help="JPEG压缩质量（0-100），值越高质量越好但文件越大，默认为70",
+    )
+    parser.add_argument(
         "--model",
         type=str,
         default=EVA02_LARGE_MODEL_DSV3_REPO,
@@ -387,20 +393,39 @@ class Predictor:
         return sorted_general_strings, rating, character_res, general_res
 
 
-def compress_image_lossless_png(image: Image.Image) -> Tuple[bytes, str]:
-    """使用 OpenCV 进行无损 PNG 编码并尽量压缩体积。
-    返回 (bytes, mime)；mime 固定为 "image/png"。
+def compress_image(image: Image.Image, quality: int = 70) -> Tuple[bytes, str]:
+    """使用 OpenCV 进行 JPEG 有损压缩。
+    参数:
+        image: 输入图像
+        quality: JPEG 质量参数（0-100）
+    返回:
+        (bytes, mime): 压缩后的字节数据和 MIME 类型
     """
     if image.mode != "RGB":
         img_rgb = image.convert("RGB")
     else:
         img_rgb = image
+
     np_img = np.array(img_rgb)
     np_bgr = cv2.cvtColor(np_img, cv2.COLOR_RGB2BGR)
-    success, buf = cv2.imencode(".png", np_bgr, [int(cv2.IMWRITE_PNG_COMPRESSION), 9])
+
+    # JPEG 有损压缩，文件小但有质量损失
+    params = [int(cv2.IMWRITE_JPEG_QUALITY), quality, int(cv2.IMWRITE_JPEG_OPTIMIZE), 1]
+    ext = ".jpg"
+    mime = "image/jpeg"
+
+    success, buf = cv2.imencode(ext, np_bgr, params)
     if not success:
-        raise RuntimeError("PNG 无损压缩失败")
-    return buf.tobytes(), "image/png"
+        raise RuntimeError("图像 JPEG 压缩失败")
+
+    return buf.tobytes(), mime
+
+
+def compress_image_lossless_png(image: Image.Image) -> Tuple[bytes, str]:
+    """兼容旧版本的函数，现在使用 JPEG 压缩。
+    返回 (bytes, mime)
+    """
+    return compress_image(image)
 
 
 def llm_annotate_image(
@@ -410,6 +435,7 @@ def llm_annotate_image(
     max_tokens: int,
     api_key: Optional[str],
     base_url: Optional[str],
+    image_quality: int = 70,
 ) -> str:
     """调用 OpenAI 兼容视觉模型进行标注。若未配置 API Key，则返回空字符串。"""
     global interrupt_received
@@ -421,7 +447,8 @@ def llm_annotate_image(
     if not api_key:
         return ""
 
-    img_bytes, mime = compress_image_lossless_png(image)
+    # 使用 JPEG 格式进行有损压缩，显著减小文件大小
+    img_bytes, mime = compress_image(image, quality=image_quality)
     b64 = base64.b64encode(img_bytes).decode("utf-8")
 
     client = (
@@ -598,6 +625,7 @@ def main() -> None:
                     max_tokens=args.openai_max_tokens,
                     api_key=OPENAI_API_KEY,
                     base_url=OPENAI_BASE_URL,
+                    image_quality=args.image_quality,
                 )
 
             # 组装 tag 输出（保留 include_characters 逻辑；不再写 rating 行）
