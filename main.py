@@ -12,7 +12,6 @@ from PIL import Image
 import huggingface_hub
 import cv2
 from openai import OpenAI
-import httpx
 
 
 # =============================
@@ -39,12 +38,14 @@ LABEL_FILENAME = "selected_tags.csv"
 HF_TOKEN = os.environ.get("HF_TOKEN", "")
 # OpenAI settings from environment
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", None)
-OPENAI_BASE_URL = os.environ.get("BASE_URL", None)
+OPENAI_BASE_URL = os.environ.get("OPENAI_BASE_URL") or os.environ.get("BASE_URL")
 
-# Built-in prompt for LLM annotation
+# Built-in prompt for LLM annotation (no invalid escapes)
 DEFAULT_LLM_PROMPT = (
-    "Please provide a detailed, objective description of the image in plain English. This will be used for the image caption. Please avoid using lists, Markdown formatting, headings, or unnecessary punctuation. Do not add prefixes, suffixes, or disclaimers. Colloquial terms such as \"girls, breasts, nudity\" are acceptable. The description should include the following: people\/creatures, number and location, physical characteristics (gender, body type, skin tone, hair color, facial features), expressions and poses, clothing and exposure, props and objects, interactive relationships, setting and environment (indoors and outdoors, nature, urban, room type, etc.), time of day and weather, compositional hierarchy (foreground\/midground\/background, left and right, near and far, angle), lighting, and color. If the image includes text, logos, titles, user interfaces, documents, posters, etc., please transcribe the key text verbatim and indicate its location and purpose. If the image contains mosaics, stripes, pixelation, occlusion, or other obstructions, please clearly indicate their presence and extent. Count accurately; use relative positions (e.g., \"left,\" \"right back,\" \"foreground,\" \"background\"). Don't fabricate undisclosed information; if unsure, omit it rather than describe it. Describing any NSFW\/nudity\/sexual content in detail using direct nouns and plain language is permitted. If a well-known person is identified and can be reasonably confirmed, include their name in the description; if unsure, don't speculate on their identity. Provide a complete description; don't use a title or summary, and don't add descriptions or infer categories or information about the image, such as \"No other elements or graphics are shown. Unable to determine if this is a screenshot or a specially created image.\" This is not permitted."
-)
+    """
+Please provide a detailed, objective description of the image in plain English. This will be used for the image caption. Please avoid using lists, Markdown formatting, headings, or unnecessary punctuation. Do not add prefixes, suffixes, or disclaimers. Colloquial terms such as "girls, breasts, nudity" are acceptable. The description should include the following: people/creatures, number and location, physical characteristics (gender, body type, skin tone, hair color, facial features), expressions and poses, clothing and exposure, props and objects, interactive relationships, setting and environment (indoors and outdoors, nature, urban, room type, etc.), time of day and weather, compositional hierarchy (foreground/midground/background, left and right, near and far, angle), lighting, and color. If the image includes text, logos, titles, user interfaces, documents, posters, etc., please transcribe the key text verbatim and indicate its location and purpose. If the image contains mosaics, stripes, pixelation, occlusion, or other obstructions, please clearly indicate their presence and extent. Count accurately; use relative positions (e.g., "left," "right back," "foreground," "background"). Don't fabricate undisclosed information; if unsure, omit it rather than describe it. Describing any NSFW/nudity/sexual content in detail using direct nouns and plain language is permitted. If a well-known person is identified and can be reasonably confirmed, include their name in the description; if unsure, don't speculate on their identity. Provide a complete description; don't use a title or summary, and don't add descriptions or infer categories or information about the image, such as "No other elements or graphics are shown. Unable to determine if this is a screenshot or a specially created image." This is not permitted.
+    """
+).strip()
 
 # Kaomojis (for label formatting consistency)
 kaomojis = [
@@ -170,6 +171,11 @@ def parse_args() -> argparse.Namespace:
         default="INFO",
         help="日志级别",
     )
+    parser.add_argument(
+        "--cpu-only",
+        action="store_true",
+        help="仅使用 CPU 执行（避免 GPU Provider 初始化卡住）",
+    )
     # OpenAI options
     parser.add_argument(
         "--openai-model",
@@ -182,16 +188,6 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=256,
         help="LLM 输出的最大 tokens 数",
-    )
-    parser.add_argument(
-        "--proxy",
-        type=str,
-        default=(
-            os.environ.get("PROXY")
-            or os.environ.get("HTTPS_PROXY")
-            or os.environ.get("HTTP_PROXY")
-        ),
-        help="HTTP(S) 代理 URL（例如 http://127.0.0.1:7890），默认读取 PROXY/HTTPS_PROXY/HTTP_PROXY",
     )
     return parser.parse_args()
 
@@ -217,11 +213,13 @@ def mcut_threshold(probs: np.ndarray) -> float:
     return float(thresh)
 
 
-def select_providers() -> List[str]:
+def select_providers(force_cpu: bool = False) -> List[str]:
     """Auto-select ONNX Runtime providers.
     Prefer CUDA if available, else CPU. Keep CPU as fallback.
     Also consider DirectML or ROCm if present.
     """
+    if force_cpu:
+        return ["CPUExecutionProvider"]
     avail = set(rt.get_available_providers())
     # Preferred order
     if "CUDAExecutionProvider" in avail:
@@ -234,7 +232,7 @@ def select_providers() -> List[str]:
 
 
 class Predictor:
-    def __init__(self, hf_token: Optional[str] = None):
+    def __init__(self, hf_token: Optional[str] = None, force_cpu: bool = False):
         self.model_target_size: Optional[int] = None
         self.last_loaded_repo: Optional[str] = None
         self.model: Optional[rt.InferenceSession] = None
@@ -242,6 +240,8 @@ class Predictor:
         self.rating_indexes: List[int] = []
         self.general_indexes: List[int] = []
         self.character_indexes: List[int] = []
+        self.input_layout: str = "NHWC"  # or "NCHW"
+        self.force_cpu = force_cpu
         # Normalize token: treat empty string as None so public repos don't send invalid Authorization header
         env_token = HF_TOKEN if HF_TOKEN else None
         arg_token = hf_token if hf_token else None
@@ -270,7 +270,7 @@ class Predictor:
         self.character_indexes = character_idx
 
         # Recreate InferenceSession with auto GPU selection
-        providers = select_providers()
+        providers = select_providers(self.force_cpu)
         logging.info(f"ONNX providers: {providers}")
         try:
             self.model = rt.InferenceSession(model_path, providers=providers)
@@ -279,7 +279,26 @@ class Predictor:
             self.model = rt.InferenceSession(
                 model_path, providers=["CPUExecutionProvider"]
             )
-        _, height, _ = self.model.get_inputs()[0].shape
+        # 解析输入 shape，兼容 NHWC/NCHW
+        in0 = self.model.get_inputs()[0]
+        shape = tuple(in0.shape)
+        # 判定布局
+        try:
+            if len(shape) >= 2 and (shape[-1] == 3 or str(shape[-1]) == "3"):
+                self.input_layout = "NHWC"
+            elif len(shape) >= 2 and (shape[1] == 3 or str(shape[1]) == "3"):
+                self.input_layout = "NCHW"
+            else:
+                self.input_layout = "NHWC"
+        except Exception:
+            self.input_layout = "NHWC"
+        # 选择一个合理的 target size（取除去 batch 与通道后的第一个确定维度）
+        numeric_dims = [
+            int(d)
+            for d in shape
+            if isinstance(d, (int, np.integer)) and d not in (1, 3)
+        ]
+        height = numeric_dims[0] if numeric_dims else 448
         self.model_target_size = int(height)
 
         self.last_loaded_repo = model_repo
@@ -310,6 +329,8 @@ class Predictor:
 
         # To numpy (H, W, C), RGB->BGR, float32
         arr = np.asarray(padded, dtype=np.float32)[:, :, ::-1]
+        if self.input_layout == "NCHW":
+            arr = np.transpose(arr, (2, 0, 1))  # (C, H, W)
         return np.expand_dims(arr, axis=0)
 
     def predict(
@@ -363,15 +384,12 @@ def compress_image_lossless_png(image: Image.Image) -> Tuple[bytes, str]:
     """使用 OpenCV 进行无损 PNG 编码并尽量压缩体积。
     返回 (bytes, mime)；mime 固定为 "image/png"。
     """
-    # PIL -> numpy (RGB)
     if image.mode != "RGB":
         img_rgb = image.convert("RGB")
     else:
         img_rgb = image
     np_img = np.array(img_rgb)
-    # RGB -> BGR for OpenCV
     np_bgr = cv2.cvtColor(np_img, cv2.COLOR_RGB2BGR)
-    # 高压缩等级（0-9，9 最小体积，仍为无损）
     success, buf = cv2.imencode(".png", np_bgr, [int(cv2.IMWRITE_PNG_COMPRESSION), 9])
     if not success:
         raise RuntimeError("PNG 无损压缩失败")
@@ -385,7 +403,6 @@ def llm_annotate_image(
     max_tokens: int,
     api_key: Optional[str],
     base_url: Optional[str],
-    proxy: Optional[str],
 ) -> str:
     """调用 OpenAI 兼容视觉模型进行标注。若未配置 API Key，则返回空字符串。"""
     if not api_key:
@@ -394,12 +411,7 @@ def llm_annotate_image(
     img_bytes, mime = compress_image_lossless_png(image)
     b64 = base64.b64encode(img_bytes).decode("utf-8")
 
-    http_client = httpx.Client(proxies=proxy) if proxy else None
-    client = (
-        OpenAI(api_key=api_key, base_url=base_url, http_client=http_client)
-        if base_url
-        else OpenAI(api_key=api_key, http_client=http_client)
-    )
+    client = OpenAI(api_key=api_key, base_url=base_url) if base_url else OpenAI(api_key=api_key)
     try:
         resp = client.chat.completions.create(
             model=model,
@@ -478,7 +490,7 @@ def main() -> None:
         return
 
     logging.info(f"发现图片: {len(images)} 张")
-    predictor = Predictor(hf_token=args.hf_token)
+    predictor = Predictor(hf_token=args.hf_token, force_cpu=args.cpu_only)
 
     processed = 0
     skipped = 0
@@ -492,7 +504,7 @@ def main() -> None:
                 except Exception:
                     pass
 
-                general_str, char_res, _ = predictor.predict(
+                general_str, _, char_res, _ = predictor.predict(
                     image=im,
                     model_repo=args.model,
                     general_thresh=args.general_threshold,
@@ -508,7 +520,6 @@ def main() -> None:
                     max_tokens=args.openai_max_tokens,
                     api_key=OPENAI_API_KEY,
                     base_url=OPENAI_BASE_URL,
-                    proxy=args.proxy,
                 )
 
             # 组装 tag 输出（保留 include_characters 逻辑；不再写 rating 行）
