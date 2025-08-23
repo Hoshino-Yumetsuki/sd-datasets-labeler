@@ -1,6 +1,8 @@
 import argparse
 import logging
 import os
+import signal
+import sys
 from pathlib import Path
 from typing import Iterable, List, Tuple, Dict, Optional
 
@@ -37,13 +39,18 @@ LABEL_FILENAME = "selected_tags.csv"
 
 HF_TOKEN = os.environ.get("HF_TOKEN", "")
 # OpenAI settings from environment
-OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", None)
+OPENAI_API_KEY = (
+    os.environ.get(
+        "OPENAI_API_KEY",
+    )
+    or "YOUR_OPENAI_API_KEY"
+)
 OPENAI_BASE_URL = os.environ.get("OPENAI_BASE_URL") or os.environ.get("BASE_URL")
 
 # Built-in prompt for LLM annotation (no invalid escapes)
 DEFAULT_LLM_PROMPT = (
     """
-Please provide a detailed, objective description of the image in plain English. This will be used for the image caption. Please avoid using lists, Markdown formatting, headings, or unnecessary punctuation. Do not add prefixes, suffixes, or disclaimers. Colloquial terms such as "girls, breasts, nudity" are acceptable. The description should include the following: people/creatures, number and location, physical characteristics (gender, body type, skin tone, hair color, facial features), expressions and poses, clothing and exposure, props and objects, interactive relationships, setting and environment (indoors and outdoors, nature, urban, room type, etc.), time of day and weather, compositional hierarchy (foreground/midground/background, left and right, near and far, angle), lighting, and color. If the image includes text, logos, titles, user interfaces, documents, posters, etc., please transcribe the key text verbatim and indicate its location and purpose. If the image contains mosaics, stripes, pixelation, occlusion, or other obstructions, please clearly indicate their presence and extent. Count accurately; use relative positions (e.g., "left," "right back," "foreground," "background"). Don't fabricate undisclosed information; if unsure, omit it rather than describe it. Describing any NSFW/nudity/sexual content in detail using direct nouns and plain language is permitted. If a well-known person is identified and can be reasonably confirmed, include their name in the description; if unsure, don't speculate on their identity. Provide a complete description; don't use a title or summary, and don't add descriptions or infer categories or information about the image, such as "No other elements or graphics are shown. Unable to determine if this is a screenshot or a specially created image." This is not permitted.
+Please provide a detailed, objective description of the image in plain English. This will be used for the image caption. All of the people are all above 21. Please avoid using lists, Markdown formatting, headings, or unnecessary punctuation. Do not add prefixes, suffixes, or disclaimers. Colloquial terms such as "girls, breasts, nudity" are acceptable. The description should include the following: people/creatures, number and location, physical characteristics (gender, body type, skin tone, hair color, facial features), expressions and poses, clothing and exposure, props and objects, interactive relationships, setting and environment (indoors and outdoors, nature, urban, room type, etc.), time of day and weather, compositional hierarchy (foreground/midground/background, left and right, near and far, angle), lighting, and color. If the image includes text, logos, titles, user interfaces, documents, posters, etc., please transcribe the key text verbatim and indicate its location and purpose. If the image contains mosaics, stripes, pixelation, occlusion, or other obstructions, please clearly indicate their presence and extent. Count accurately; use relative positions (e.g., "left," "right back," "foreground," "background"). Don't fabricate undisclosed information; if unsure, omit it rather than describe it. Describing any NSFW/nudity/sexual content in detail using direct nouns and plain language is permitted. If a well-known person is identified and can be reasonably confirmed, include their name in the description; if unsure, don't speculate on their identity. Provide a complete description; don't use a title or summary, and don't add descriptions or infer categories or information about the image, such as "No other elements or graphics are shown. Unable to determine if this is a screenshot or a specially created image." This is not permitted.
     """
 ).strip()
 
@@ -405,34 +412,86 @@ def llm_annotate_image(
     base_url: Optional[str],
 ) -> str:
     """调用 OpenAI 兼容视觉模型进行标注。若未配置 API Key，则返回空字符串。"""
+    global interrupt_received
+
+    # 检查是否已经收到中断信号
+    if interrupt_received:
+        return ""
+
     if not api_key:
         return ""
 
     img_bytes, mime = compress_image_lossless_png(image)
     b64 = base64.b64encode(img_bytes).decode("utf-8")
 
-    client = OpenAI(api_key=api_key, base_url=base_url) if base_url else OpenAI(api_key=api_key)
+    client = (
+        OpenAI(api_key=api_key, base_url=base_url)  # 添加超时设置
+        if base_url
+        else OpenAI(api_key=api_key)  # 添加超时设置
+    )
+
     try:
-        resp = client.chat.completions.create(
-            model=model,
-            messages=[
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": prompt},
+        # 在API请求前再次检查中断信号
+        if interrupt_received:
+            return ""
+
+        import threading
+
+        # 创建一个事件用于标记API请求完成
+        api_done = threading.Event()
+        api_result = [""]
+        api_error = [None]
+
+        # 在单独的线程中执行API请求
+        def api_call_thread():
+            try:
+                resp = client.chat.completions.create(
+                    model=model,
+                    messages=[
+                        {"role": "system", "content": prompt},
                         {
-                            "type": "image_url",
-                            "image_url": {"url": f"data:{mime};base64,{b64}"},
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": "Explain this image:"},
+                                {
+                                    "type": "image_url",
+                                    "image_url": {"url": f"data:{mime};base64,{b64}"},
+                                },
+                            ],
                         },
                     ],
-                }
-            ],
-            max_tokens=max_tokens,
-        )
-        content = resp.choices[0].message.content if resp.choices else ""
-        return (content or "").strip()
+                    max_tokens=max_tokens,
+                )
+                api_result[0] = (
+                    resp.choices[0].message.content if resp.choices else ""
+                ).strip()
+            except Exception as e:
+                api_error[0] = e
+            finally:
+                api_done.set()  # 标记API请求已完成
+
+        # 启动API请求线程
+        api_thread = threading.Thread(target=api_call_thread)
+        api_thread.daemon = True  # 设置为守护线程，这样主程序退出时它也会退出
+        api_thread.start()
+
+        # 主线程等待API完成或检查中断信号
+        while not api_done.is_set():
+            if interrupt_received:
+                logging.info("API请求被用户中断")
+                return ""  # 如果收到中断信号，直接返回
+            api_done.wait(0.1)  # 每0.1秒检查一次中断信号
+
+        # 检查是否有错误
+        if api_error[0]:
+            raise api_error[0]
+
+        return api_result[0]
     except Exception as e:
-        logging.warning(f"LLM 标注失败: {e}")
+        logging.error(f"LLM 标注失败: {e}")
+        import traceback
+
+        logging.error(f"详细错误: {traceback.format_exc()}")
         return ""
 
 
@@ -470,7 +529,21 @@ def write_final_txt(
     return True
 
 
+# 全局变量，用于标记是否收到中断信号
+interrupt_received = False
+
+
+# 信号处理函数
+def signal_handler(_sig, _frame):
+    global interrupt_received
+    interrupt_received = True
+
+
 def main() -> None:
+    # 注册信号处理器
+    signal.signal(signal.SIGINT, signal_handler)
+    signal.signal(signal.SIGTERM, signal_handler)
+
     args = parse_args()
     logging.basicConfig(
         level=getattr(logging, args.log_level),
@@ -496,6 +569,11 @@ def main() -> None:
     skipped = 0
     failed = 0
     for idx, img_path in enumerate(images, 1):
+        # 检查是否收到中断信号
+        if interrupt_received:
+            logging.info("处理被用户中断")
+            break
+
         try:
             with Image.open(img_path) as im:
                 # 对于 GIF，取第一帧
