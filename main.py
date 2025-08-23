@@ -5,6 +5,9 @@ import signal
 import sys
 from pathlib import Path
 from typing import Iterable, List, Tuple, Dict, Optional
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import threading
+import time
 
 import base64
 import numpy as np
@@ -202,6 +205,18 @@ def parse_args() -> argparse.Namespace:
         default=256,
         help="LLM 输出的最大 tokens 数",
     )
+    parser.add_argument(
+        "--max-workers",
+        type=int,
+        default=4,
+        help="最大并发处理数量（默认4）",
+    )
+    parser.add_argument(
+        "--api-concurrent",
+        type=int,
+        default=3,
+        help="同时进行的API请求数量（默认3）",
+    )
     return parser.parse_args()
 
 
@@ -255,6 +270,7 @@ class Predictor:
         self.character_indexes: List[int] = []
         self.input_layout: str = "NHWC"  # or "NCHW"
         self.force_cpu = force_cpu
+        self._model_lock = threading.Lock()  # 添加线程锁保护模型访问
         # Normalize token: treat empty string as None so public repos don't send invalid Authorization header
         env_token = HF_TOKEN if HF_TOKEN else None
         arg_token = hf_token if hf_token else None
@@ -355,13 +371,14 @@ class Predictor:
         character_thresh: float,
         character_mcut_enabled: bool,
     ) -> Tuple[str, Dict[str, float], Dict[str, float], Dict[str, float]]:
-        self.load_model(model_repo)
+        with self._model_lock:  # 使用锁保护模型访问
+            self.load_model(model_repo)
 
-        inp = self.prepare_image(image)
-        assert self.model is not None
-        input_name = self.model.get_inputs()[0].name
-        label_name = self.model.get_outputs()[0].name
-        preds = self.model.run([label_name], {input_name: inp})[0]
+            inp = self.prepare_image(image)
+            assert self.model is not None
+            input_name = self.model.get_inputs()[0].name
+            label_name = self.model.get_outputs()[0].name
+            preds = self.model.run([label_name], {input_name: inp})[0]
 
         labels = list(zip(self.tag_names, preds[0].astype(float)))
 
@@ -462,58 +479,26 @@ def llm_annotate_image(
         if interrupt_received:
             return ""
 
-        import threading
-
-        # 创建一个事件用于标记API请求完成
-        api_done = threading.Event()
-        api_result = [""]
-        api_error = [None]
-
-        # 在单独的线程中执行API请求
-        def api_call_thread():
-            try:
-                resp = client.chat.completions.create(
-                    model=model,
-                    messages=[
-                        {"role": "system", "content": prompt},
+        # 直接进行API调用，不再使用额外的线程包装
+        # 因为这个函数本身就会在线程池中被调用
+        resp = client.chat.completions.create(
+            model=model,
+            messages=[
+                {"role": "system", "content": prompt},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Explain this image:"},
                         {
-                            "role": "user",
-                            "content": [
-                                {"type": "text", "text": "Explain this image:"},
-                                {
-                                    "type": "image_url",
-                                    "image_url": {"url": f"data:{mime};base64,{b64}"},
-                                },
-                            ],
+                            "type": "image_url",
+                            "image_url": {"url": f"data:{mime};base64,{b64}"},
                         },
                     ],
-                    max_tokens=max_tokens,
-                )
-                api_result[0] = (
-                    resp.choices[0].message.content if resp.choices else ""
-                ).strip()
-            except Exception as e:
-                api_error[0] = e
-            finally:
-                api_done.set()  # 标记API请求已完成
-
-        # 启动API请求线程
-        api_thread = threading.Thread(target=api_call_thread)
-        api_thread.daemon = True  # 设置为守护线程，这样主程序退出时它也会退出
-        api_thread.start()
-
-        # 主线程等待API完成或检查中断信号
-        while not api_done.is_set():
-            if interrupt_received:
-                logging.info("API请求被用户中断")
-                return ""  # 如果收到中断信号，直接返回
-            api_done.wait(0.1)  # 每0.1秒检查一次中断信号
-
-        # 检查是否有错误
-        if api_error[0]:
-            raise api_error[0]
-
-        return api_result[0]
+                },
+            ],
+            max_tokens=max_tokens,
+        )
+        return (resp.choices[0].message.content if resp.choices else "").strip()
     except Exception as e:
         logging.error(f"LLM 标注失败: {e}")
         import traceback
@@ -566,6 +551,79 @@ def signal_handler(_sig, _frame):
     interrupt_received = True
 
 
+def process_single_image(
+    img_path: Path,
+    predictor: Predictor,
+    args: argparse.Namespace,
+) -> Tuple[str, bool]:  # 返回 (status_message, success)
+    """处理单张图片的函数，用于并发执行"""
+    try:
+        if interrupt_received:
+            return f"中断: {img_path}", False
+
+        with Image.open(img_path) as im:
+            # 对于 GIF，取第一帧
+            try:
+                im.seek(0)
+            except Exception:
+                pass
+
+            # 复制图像以避免在多线程中共享PIL对象
+            im_copy = im.copy()
+
+            # 模型预测和LLM标注可以并行执行
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                # 提交模型预测任务
+                model_future = executor.submit(
+                    predictor.predict,
+                    im_copy,
+                    args.model,
+                    args.general_threshold,
+                    args.mcut_general,
+                    args.character_threshold,
+                    args.mcut_character,
+                )
+
+                # 提交LLM标注任务（如果配置了API Key）
+                llm_future = None
+                if OPENAI_API_KEY and OPENAI_API_KEY != "YOUR_OPENAI_API_KEY":
+                    llm_future = executor.submit(
+                        llm_annotate_image,
+                        im_copy,
+                        args.openai_model,
+                        DEFAULT_LLM_PROMPT,
+                        args.openai_max_tokens,
+                        OPENAI_API_KEY,
+                        OPENAI_BASE_URL,
+                        args.image_quality,
+                    )
+
+                # 等待结果
+                general_str, _, char_res, _ = model_future.result()
+                llm_out = llm_future.result() if llm_future else ""
+
+        # 组装 tag 输出
+        final_tags = general_str
+        if args.include_characters and char_res:
+            chars_sorted = ", ".join(
+                x for x, _ in sorted(char_res.items(), key=lambda x: x[1], reverse=True)
+            )
+            if final_tags:
+                final_tags = args.tag_separator.join([final_tags, chars_sorted])
+            else:
+                final_tags = chars_sorted
+
+        write_final_txt(
+            img_path=img_path,
+            llm_output=llm_out,
+            tag_output=final_tags,
+        )
+        return f"完成: {img_path.name}", True
+
+    except Exception as e:
+        return f"失败: {img_path.name} | {e}", False
+
+
 def main() -> None:
     # 注册信号处理器
     signal.signal(signal.SIGINT, signal_handler)
@@ -590,77 +648,61 @@ def main() -> None:
         return
 
     logging.info(f"发现图片: {len(images)} 张")
+    logging.info(f"使用 {args.max_workers} 个并发工作线程")
+
     predictor = Predictor(hf_token=args.hf_token, force_cpu=args.cpu_only)
 
     processed = 0
-    skipped = 0
     failed = 0
-    for idx, img_path in enumerate(images, 1):
-        # 检查是否收到中断信号
-        if interrupt_received:
-            logging.info("处理被用户中断")
-            break
+    start_time = time.time()
 
-        try:
-            with Image.open(img_path) as im:
-                # 对于 GIF，取第一帧
-                try:
-                    im.seek(0)
-                except Exception:
-                    pass
+    # 使用线程池并发处理图片
+    with ThreadPoolExecutor(max_workers=args.max_workers) as executor:
+        # 提交所有任务
+        future_to_path = {
+            executor.submit(process_single_image, img_path, predictor, args): img_path
+            for img_path in images
+        }
 
-                general_str, _, char_res, _ = predictor.predict(
-                    image=im,
-                    model_repo=args.model,
-                    general_thresh=args.general_threshold,
-                    general_mcut_enabled=args.mcut_general,
-                    character_thresh=args.character_threshold,
-                    character_mcut_enabled=args.mcut_character,
-                )
-                # 生成 LLM 输出（若配置了 API Key）
-                llm_out = llm_annotate_image(
-                    image=im,
-                    model=args.openai_model,
-                    prompt=DEFAULT_LLM_PROMPT,
-                    max_tokens=args.openai_max_tokens,
-                    api_key=OPENAI_API_KEY,
-                    base_url=OPENAI_BASE_URL,
-                    image_quality=args.image_quality,
-                )
+        # 处理完成的任务
+        for future in as_completed(future_to_path):
+            if interrupt_received:
+                logging.info("处理被用户中断")
+                break
 
-            # 组装 tag 输出（保留 include_characters 逻辑；不再写 rating 行）
-            final_tags = general_str
-            if args.include_characters and char_res:
-                chars_sorted = ", ".join(
-                    x
-                    for x, _ in sorted(
-                        char_res.items(), key=lambda x: x[1], reverse=True
-                    )
-                )
-                if final_tags:
-                    final_tags = args.tag_separator.join([final_tags, chars_sorted])
+            img_path = future_to_path[future]
+            try:
+                status_msg, success = future.result()
+                if success:
+                    processed += 1
+                    # 打印单张图片完成信息，包括输出文件路径
+                    out_txt = img_path.with_suffix(".txt")
+                    logging.info(f"完成: {img_path} -> {out_txt}")
                 else:
-                    final_tags = chars_sorted
+                    failed += 1
+                    logging.warning(status_msg)  # 打印失败信息
 
-            changed = write_final_txt(
-                img_path=img_path,
-                llm_output=llm_out,
-                tag_output=final_tags,
-            )
-            if changed:
-                processed += 1
-                logging.info(f"完成: {img_path} -> {img_path.with_suffix('.txt')}")
-            else:
-                skipped += 1
-            if idx % 20 == 0 or idx == len(images):
-                logging.info(
-                    f"进度 {idx}/{len(images)} | 已写入: {processed} 跳过: {skipped} 失败: {failed}"
-                )
-        except Exception as e:
-            failed += 1
-            logging.warning(f"处理失败: {img_path} | {e}")
+                # 每处理20张或最后一张时显示进度
+                total_completed = processed + failed
+                if total_completed % 20 == 0 or total_completed == len(images):
+                    elapsed = time.time() - start_time
+                    rate = total_completed / elapsed if elapsed > 0 else 0
+                    logging.info(
+                        f"进度 {total_completed}/{len(images)} | "
+                        f"成功: {processed} 失败: {failed} | "
+                        f"速度: {rate:.1f} 图片/秒"
+                    )
 
-    logging.info(f"完成 | 已写入: {processed} 跳过: {skipped} 失败: {failed}")
+            except Exception as e:
+                failed += 1
+                logging.warning(f"处理异常: {img_path} | {e}")
+
+    elapsed = time.time() - start_time
+    avg_rate = (processed + failed) / elapsed if elapsed > 0 else 0
+    logging.info(
+        f"✅ 处理完成 | 成功: {processed} 失败: {failed} | "
+        f"总耗时: {elapsed:.1f}秒 | 平均速度: {avg_rate:.1f} 图片/秒"
+    )
 
 
 if __name__ == "__main__":
