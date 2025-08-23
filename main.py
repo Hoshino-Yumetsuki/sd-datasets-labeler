@@ -12,6 +12,7 @@ from PIL import Image
 import huggingface_hub
 import cv2
 from openai import OpenAI
+import httpx
 
 
 # =============================
@@ -179,8 +180,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--openai-max-tokens",
         type=int,
-        default=2048,
+        default=256,
         help="LLM 输出的最大 tokens 数",
+    )
+    parser.add_argument(
+        "--proxy",
+        type=str,
+        default=(
+            os.environ.get("PROXY")
+            or os.environ.get("HTTPS_PROXY")
+            or os.environ.get("HTTP_PROXY")
+        ),
+        help="HTTP(S) 代理 URL（例如 http://127.0.0.1:7890），默认读取 PROXY/HTTPS_PROXY/HTTP_PROXY",
     )
     return parser.parse_args()
 
@@ -374,6 +385,7 @@ def llm_annotate_image(
     max_tokens: int,
     api_key: Optional[str],
     base_url: Optional[str],
+    proxy: Optional[str],
 ) -> str:
     """调用 OpenAI 兼容视觉模型进行标注。若未配置 API Key，则返回空字符串。"""
     if not api_key:
@@ -382,10 +394,11 @@ def llm_annotate_image(
     img_bytes, mime = compress_image_lossless_png(image)
     b64 = base64.b64encode(img_bytes).decode("utf-8")
 
+    http_client = httpx.Client(proxies=proxy) if proxy else None
     client = (
-        OpenAI(api_key=api_key, base_url=base_url)
+        OpenAI(api_key=api_key, base_url=base_url, http_client=http_client)
         if base_url
-        else OpenAI(api_key=api_key)
+        else OpenAI(api_key=api_key, http_client=http_client)
     )
     try:
         resp = client.chat.completions.create(
@@ -495,6 +508,7 @@ def main() -> None:
                     max_tokens=args.openai_max_tokens,
                     api_key=OPENAI_API_KEY,
                     base_url=OPENAI_BASE_URL,
+                    proxy=args.proxy,
                 )
 
             # 组装 tag 输出（保留 include_characters 逻辑；不再写 rating 行）
